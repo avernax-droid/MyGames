@@ -67,6 +67,7 @@
 # - 24/11/2026: Realinhamento dos IDs de status para compatibilidade com a base de produção (Cancelado pelo cliente=21, Reagendado=24, Carência=25; elegibilidade de repescagem=1, 23, 24, 25).
 # - 27/11/2026: Substituição do usuario_admin_id fixo (1) por subconsulta dinâmica do primeiro administrador válido nos inserts de historico_status_protocolo das funções de repescagem.
 # - 28/11/2026: Direcionamento do usuario_admin_id para o usuário de serviço dedicado webhooks_n8n (com fallback seguro) nas funções de webhook C2 e repescagem, incluindo registro de histórico no cancelamento C2.
+# - 01/12/2026: Bloqueio de gravação de protocolo e disparo do Gatilho A em finalizar_proposta quando a API dos Correios falhar (sem codigo_rastreio/e_ticket), e adição de 1 retentativa rápida em gerar_codigo_rastreio.
 # ==============================================================================
 
 import mysql.connector
@@ -517,6 +518,15 @@ def finalizar_proposta(dados_proposta):
             
         e_ticket, codigo_rastreio = gerar_codigo_rastreio(dados_remetente, protocolo, itens_avaliados)
         
+        # Trava de integridade: não grava protocolo sem etiqueta válida dos Correios
+        if not codigo_rastreio or not e_ticket:
+            logging.error(f"Protocolo {protocolo} abortado antes da gravação: API dos Correios não retornou código de rastreio.")
+            return {
+                "erro_correios": True,
+                "e_ticket": None,
+                "codigo_rastreio": None
+            }
+
         sql = """INSERT INTO protocolos_recompra 
                   (cliente_id, numero_protocolo, status, status_id, valor_total_pix, valor_total_credito, data_criacao, canal_aquisicao_id, e_ticket, codigo_rastreio) 
                   VALUES (%s, %s, 'Aberto', 1, %s, %s, NOW(), %s, %s, %s)"""
@@ -747,31 +757,36 @@ def gerar_codigo_rastreio(dados_remetente, numero_protocolo, itens_avaliados):
         "Accept": "application/json"
     }
 
-    try:
-        resp = requests.post(url_api, json=payload, headers=headers, timeout=20)
-        
-        if resp.status_code in (200, 201):
-            dados_resposta = resp.json()
-            codigo_rastreio = dados_resposta.get('codigoObjeto')
-            e_ticket = dados_resposta.get('eticket', codigo_rastreio)
+    max_tentativas = 2
+    for tentativa in range(1, max_tentativas + 1):
+        try:
+            resp = requests.post(url_api, json=payload, headers=headers, timeout=15)
             
-            if codigo_rastreio:
-                logging.info(f"SUCESSO REST! Código de Postagem: {codigo_rastreio}")
-                return e_ticket, codigo_rastreio 
-            else:
-                logging.error(f"Sucesso HTTP, mas JSON sem código de rastreio: {resp.text}")
-                return None, None
+            if resp.status_code in (200, 201):
+                dados_resposta = resp.json()
+                codigo_rastreio = dados_resposta.get('codigoObjeto')
+                e_ticket = dados_resposta.get('eticket', codigo_rastreio)
                 
-        elif resp.status_code == 400:
-            logging.error(f"Erro 400 - Validação dos Correios: {resp.json().get('msgs', resp.text)}")
-            return None, None
-        else:
-            logging.error(f"Falha na integração REST HTTP {resp.status_code}: {resp.text}")
-            return None, None
+                if codigo_rastreio:
+                    logging.info(f"SUCESSO REST! Código de Postagem: {codigo_rastreio}")
+                    return e_ticket, codigo_rastreio 
+                else:
+                    logging.error(f"Sucesso HTTP, mas JSON sem código de rastreio: {resp.text}")
+                    return None, None
+                    
+            elif resp.status_code == 400:
+                logging.error(f"Erro 400 - Validação dos Correios: {resp.json().get('msgs', resp.text)}")
+                return None, None
+            else:
+                logging.error(f"Falha na integração REST HTTP {resp.status_code} (tentativa {tentativa}/{max_tentativas}): {resp.text}")
 
-    except Exception as e:
-        logging.error(f"Erro interno no processamento JSON: {e}")
-        return None, None
+        except Exception as e:
+            logging.error(f"Erro de comunicação na API REST dos Correios (tentativa {tentativa}/{max_tentativas}): {e}")
+
+        if tentativa < max_tentativas:
+            time.sleep(2)
+
+    return None, None
 
 def enviar_webhook_novo_protocolo(protocolo, cliente, itens_avaliados, total_pix, codigo_rastreio, data_promessa, data_expiracao):
     url_webhook = _limpar_env('N8N_WEBHOOK_URL') or _limpar_env('WEBHOOK_AGENTE_URL_A')

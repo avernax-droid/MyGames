@@ -18,6 +18,7 @@
   - 27/07/2026: Inclusão de script de validação matemática visual do CPF no submit do formulário para barrar dados inválidos no front-end.
   - 27/07/2026: Ajuste na UX: Validação imediata do CPF nos eventos blur e keydown para impedir avanço de campo ao digitar dado inválido.
   - 04/11/2026: Inclusão dos atributos de acessibilidade (inputmode e type="tel") vindos da versão mobile.
+  - 01/12/2026: Exibição de alerta de instabilidade dos Correios (erro_correios) e reaplicação automática de máscaras ao retornar com dados da sessão.
   ==============================================================================
 #}
 {% extends "base.html" %}
@@ -32,6 +33,13 @@
         </h2>
     </header>
 
+    {% if erro_correios %}
+    <div role="alert" style="background: rgba(255, 77, 77, 0.14); border: 1px solid #ff4d4d; border-left: 4px solid #ff4d4d; color: #ffd6d6; padding: 14px 16px; border-radius: 6px; margin-bottom: 20px; font-size: 0.92rem; line-height: 1.45;">
+        <strong style="color: #ff6b6b; display: block; margin-bottom: 4px;">⚠ Instabilidade temporária nos Correios</strong>
+        {{ erro_correios }}
+    </div>
+    {% endif %}
+
     <form action="/finalizar-lote" method="POST">
         
         <div class="row">
@@ -44,7 +52,7 @@
             </div>
             <div class="input-group" style="flex: 1;">
                 <label for="nome">Nome Completo *</label>
-                <input type="text" id="nome" name="nome" value="{{ (cliente.nome or '')|e }}" required style="background: #121212; border: 1px solid #444; color: #fff; padding: 10px; border-radius: 4px;">
+                <input type="text" id="nome" name="nome" value="{{ (cliente.nome or cliente.nome_completo or '')|e }}" required style="background: #121212; border: 1px solid #444; color: #fff; padding: 10px; border-radius: 4px;">
             </div>
         </div>
 
@@ -172,6 +180,15 @@
         
         return true;
     }
+
+    document.addEventListener('DOMContentLoaded', function() {
+        const cpfEl = document.getElementById('cpf');
+        const cepEl = document.getElementById('cep');
+        const zapEl = document.getElementById('whatsapp');
+        if (cpfEl && cpfEl.value) cpfEl.value = aplicarMascaraCPF(cpfEl.value);
+        if (cepEl && cepEl.value) cepEl.value = aplicarMascaraCEP(cepEl.value);
+        if (zapEl && zapEl.value) zapEl.value = aplicarMascaraWhatsApp(zapEl.value);
+    });
 
     document.getElementById('cpf').addEventListener('blur', function() {
         const cpfLimpo = this.value.replace(/\D/g, ''); 

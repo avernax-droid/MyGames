@@ -56,6 +56,7 @@
 # - 04/11/2026: Inclusão da data_promessa no dicionário dados_email na rota /finalizar.
 # - 09/11/2026: Criação do endpoint POST /api/webhook/agente/cancelar_protocolo para tratar o Gatilho C2 (Cancelamento via WhatsApp).
 # - 21/11/2026: Padronização da validação Bearer Token (N8N_BEARER_TOKEN) e criação dos endpoints POST /api/webhook/agente/reagendar_postagem e POST /api/webhook/agente/falta_contato para o fluxo de repescagem.
+# - 01/12/2026: Inclusão de validação de retorno dos Correios (codigo_rastreio e e_ticket) nas rotas /finalizar e /identificacao para impedir finalização sem etiqueta em caso de instabilidade da API.
 # ==============================================================================
 
 import os
@@ -604,8 +605,18 @@ def identificacao():
     itens = session.get('itens_avaliados', [])
     if not itens:
         return redirect(url_for('produto'))
+
+    erro_correios = session.pop('erro_correios', None)
+    cliente_dados = {}
+    if 'cliente_id' in session:
+        cliente_dados = engine.obter_cliente(session['cliente_id']) or {}
     
-    return render_smart_template('cadastro_complementar.html', fase_atual=5, cliente={})
+    return render_smart_template(
+        'cadastro_complementar.html',
+        fase_atual=5,
+        cliente=cliente_dados,
+        erro_correios=erro_correios
+    )
 
 @app.route('/finalizar-lote', methods=['POST'])
 def finalizar_lote():
@@ -692,50 +703,61 @@ def finalizar():
 
     res_protocolo = engine.finalizar_proposta(dados_protocolo)
 
-    if res_protocolo:
-        for item in itens:
-            produto_id_original = item.get('produto_id')
-            item['produto_id'] = int(produto_id_original) if str(produto_id_original).isdigit() else 0
-            
-            engine.registrar_item_periciado(res_protocolo['id'], item)
-        
-        e_ticket = res_protocolo.get('e_ticket')
-        codigo_rastreio = res_protocolo.get('codigo_rastreio')
-
-        empresa = engine.obter_dados_empresa()
-        
-        cep_bruto = ''.join(filter(str.isdigit, str(empresa.get('cep', '')))) if empresa else ''
-        cep_empresa_formatado = f"{cep_bruto[:5]}-{cep_bruto[5:]}" if len(cep_bruto) == 8 else cep_bruto
-        
-        nome_fantasia_seguro = empresa.get('nome_fantasia', 'MyGames') if empresa else 'MyGames'
-
-        # --- REPASSE COMPLETO DE DATAS E DADOS PARA O E-MAIL ---
-        dados_email = {
-            'protocolo': res_protocolo['numero'],
-            'quantidade_itens': len(itens),
-            'total_pix': total_pix,
-            'e_ticket': e_ticket,
-            'codigo_rastreio': codigo_rastreio,
-            'data_promessa': session.get('data_promessa'),
-            'data_expiracao': session.get('data_expiracao')
-        }
-        
-        engine.enviar_email_resumo(cliente, dados_email, itens)
-        
-        return render_smart_template(
-            'sucesso.html', 
-            protocolo=res_protocolo['numero'], 
-            total_lote=total_pix, 
-            fase_atual=6,
-            e_ticket=e_ticket,
-            codigo_rastreio=codigo_rastreio,
-            nome_fantasia=nome_fantasia_seguro,
-            dados_empresa=empresa,
-            empresa=empresa,
-            cep_empresa_formatado=cep_empresa_formatado
+    # Trava de segurança: exige retorno válido dos Correios antes de gravar itens e concluir a venda
+    if (
+        not res_protocolo
+        or res_protocolo.get('erro_correios')
+        or not res_protocolo.get('codigo_rastreio')
+        or not res_protocolo.get('e_ticket')
+    ):
+        session['erro_correios'] = (
+            "O sistema dos Correios está passando por uma instabilidade momentânea e não foi possível "
+            "gerar sua etiqueta de postagem agora. Sua cotação continua salva — por favor, aguarde "
+            "alguns minutos e tente enviar novamente."
         )
+        return redirect(url_for('identificacao'))
+
+    for item in itens:
+        produto_id_original = item.get('produto_id')
+        item['produto_id'] = int(produto_id_original) if str(produto_id_original).isdigit() else 0
+        
+        engine.registrar_item_periciado(res_protocolo['id'], item)
     
-    return "Erro ao finalizar agendamento.", 500
+    e_ticket = res_protocolo.get('e_ticket')
+    codigo_rastreio = res_protocolo.get('codigo_rastreio')
+
+    empresa = engine.obter_dados_empresa()
+    
+    cep_bruto = ''.join(filter(str.isdigit, str(empresa.get('cep', '')))) if empresa else ''
+    cep_empresa_formatado = f"{cep_bruto[:5]}-{cep_bruto[5:]}" if len(cep_bruto) == 8 else cep_bruto
+    
+    nome_fantasia_seguro = empresa.get('nome_fantasia', 'MyGames') if empresa else 'MyGames'
+
+    # --- REPASSE COMPLETO DE DATAS E DADOS PARA O E-MAIL ---
+    dados_email = {
+        'protocolo': res_protocolo['numero'],
+        'quantidade_itens': len(itens),
+        'total_pix': total_pix,
+        'e_ticket': e_ticket,
+        'codigo_rastreio': codigo_rastreio,
+        'data_promessa': session.get('data_promessa'),
+        'data_expiracao': session.get('data_expiracao')
+    }
+    
+    engine.enviar_email_resumo(cliente, dados_email, itens)
+    
+    return render_smart_template(
+        'sucesso.html', 
+        protocolo=res_protocolo['numero'], 
+        total_lote=total_pix, 
+        fase_atual=6,
+        e_ticket=e_ticket,
+        codigo_rastreio=codigo_rastreio,
+        nome_fantasia=nome_fantasia_seguro,
+        dados_empresa=empresa,
+        empresa=empresa,
+        cep_empresa_formatado=cep_empresa_formatado
+    )
 
 @app.route('/api/obter_cliente_por_cpf')
 def api_obter_cliente_por_cpf():
