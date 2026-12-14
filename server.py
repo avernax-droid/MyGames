@@ -57,11 +57,13 @@
 # - 09/11/2026: Criação do endpoint POST /api/webhook/agente/cancelar_protocolo para tratar o Gatilho C2 (Cancelamento via WhatsApp).
 # - 21/11/2026: Padronização da validação Bearer Token (N8N_BEARER_TOKEN) e criação dos endpoints POST /api/webhook/agente/reagendar_postagem e POST /api/webhook/agente/falta_contato para o fluxo de repescagem.
 # - 01/12/2026: Inclusão de validação de retorno dos Correios (codigo_rastreio e e_ticket) nas rotas /finalizar e /identificacao para impedir finalização sem etiqueta em caso de instabilidade da API.
+# - 14/12/2026: Simetria de autenticação na função _validar_token_webhook_n8n para aceitar AGENTE_API_TOKEN, N8N_BEARER_TOKEN e AGENTE_TOKEN_ENVIO (com comparação segura via hmac e log de auditoria em falhas 401/403).
 # ==============================================================================
 
 import os
 import json
 import uuid
+import hmac
 from dotenv import load_dotenv
 from flask import Flask, render_template, request, redirect, url_for, session, jsonify, send_from_directory
 from werkzeug.utils import secure_filename
@@ -88,21 +90,53 @@ app.config['SESSION_PERMANENT'] = False
 app.config['SESSION_FILE_DIR'] = os.path.join(app.root_path, 'flask_session')
 Session(app)
 
-# --- FUNÇÃO AUXILIAR: VALIDAÇÃO DE BEARER TOKEN N8N ---
+# --- FUNÇÃO AUXILIAR: VALIDAÇÃO SIMÉTRICA DE BEARER TOKEN N8N ---
+def _obter_tokens_webhook_validos():
+    """Coleta e sanitiza os tokens de integração configurados no .env."""
+    tokens = set()
+    for chave in ('AGENTE_API_TOKEN', 'N8N_BEARER_TOKEN', 'AGENTE_TOKEN_ENVIO'):
+        valor = os.getenv(chave)
+        if valor:
+            limpo = str(valor).strip().strip('"').strip("'").strip()
+            if limpo:
+                tokens.add(limpo)
+    return tokens
+
+
 def _validar_token_webhook_n8n(req):
     """
-    Valida o cabeçalho Authorization: Bearer <TOKEN> utilizando o padrão unificado N8N_BEARER_TOKEN
-    (com fallback seguro para AGENTE_TOKEN_ENVIO).
+    Valida o cabeçalho Authorization: Bearer <TOKEN> aceitando de forma simétrica
+    AGENTE_API_TOKEN, N8N_BEARER_TOKEN ou AGENTE_TOKEN_ENVIO, com log de auditoria.
     """
-    auth_header = req.headers.get('Authorization', '')
-    token_bruto = os.getenv('N8N_BEARER_TOKEN') or os.getenv('AGENTE_TOKEN_ENVIO') or ''
-    token_esperado = str(token_bruto).strip().strip('"').strip("'").strip()
+    auth_header = req.headers.get('Authorization', '').strip()
+    ip_origem = req.headers.get('X-Forwarded-For', req.remote_addr or 'desconhecido')
+    if ',' in ip_origem:
+        ip_origem = ip_origem.split(',')[0].strip()
+
+    tokens_validos = _obter_tokens_webhook_validos()
 
     if not auth_header or not auth_header.startswith('Bearer '):
+        print(
+            f"[WEBHOOK_AUTH][401] Rota={req.path} IP={ip_origem} Motivo=Header Authorization ausente ou sem prefixo Bearer",
+            flush=True
+        )
         return False, 401, 'Token de autorização ausente ou mal formatado'
 
     token_recebido = auth_header.split(' ', 1)[1].strip()
-    if not token_esperado or token_recebido != token_esperado:
+    if not tokens_validos or not token_recebido:
+        print(
+            f"[WEBHOOK_AUTH][403] Rota={req.path} IP={ip_origem} Motivo=Nenhum token configurado no servidor ou token vazio",
+            flush=True
+        )
+        return False, 403, 'Token de autorização inválido'
+
+    autorizado = any(hmac.compare_digest(token_recebido, token_val) for token_val in tokens_validos)
+    if not autorizado:
+        prefixo_mascarado = f"{token_recebido[:4]}..." if len(token_recebido) >= 4 else "***"
+        print(
+            f"[WEBHOOK_AUTH][403] Rota={req.path} IP={ip_origem} Motivo=Token não reconhecido (prefixo={prefixo_mascarado})",
+            flush=True
+        )
         return False, 403, 'Token de autorização inválido'
 
     return True, 200, 'OK'
@@ -816,7 +850,7 @@ def api_buscar_produtos():
 def webhook_cancelar_protocolo():
     """
     Endpoint seguro para receber a solicitação de cancelamento via Agente de WhatsApp.
-    Requer Header: Authorization: Bearer <N8N_BEARER_TOKEN>
+    Requer Header: Authorization: Bearer <TOKEN_VALIDO>
     """
     autorizado, status_auth, msg_auth = _validar_token_webhook_n8n(request)
     if not autorizado:
@@ -853,7 +887,7 @@ def webhook_cancelar_protocolo():
 def webhook_reagendar_postagem():
     """
     Endpoint seguro para receber a nova data prevista de postagem via Agente de WhatsApp.
-    Requer Header: Authorization: Bearer <N8N_BEARER_TOKEN>
+    Requer Header: Authorization: Bearer <TOKEN_VALIDO>
     """
     autorizado, status_auth, msg_auth = _validar_token_webhook_n8n(request)
     if not autorizado:
@@ -904,7 +938,7 @@ def webhook_falta_contato():
     """
     Endpoint seguro para receber a notificação de falta de contato após 3 tentativas,
     iniciando a janela de carência configurada em PRAZO_CARENCIA_EXPIRACAO_DIAS.
-    Requer Header: Authorization: Bearer <N8N_BEARER_TOKEN>
+    Requer Header: Authorization: Bearer <TOKEN_VALIDO>
     """
     autorizado, status_auth, msg_auth = _validar_token_webhook_n8n(request)
     if not autorizado:
